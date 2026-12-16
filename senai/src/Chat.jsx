@@ -1,6 +1,36 @@
 import { useState, useRef, useEffect } from "react";
 import { supabase } from "./supabaseClient";
 
+// Browser speech features (Chrome, Edge and Safari support them; Firefox has no speech input)
+const SpeechRecognition =
+  typeof window !== "undefined"
+    ? window.SpeechRecognition || window.webkitSpeechRecognition
+    : null;
+const canSpeak = typeof window !== "undefined" && "speechSynthesis" in window;
+
+// Clean markdown symbols and split text into short chunks so long replies read smoothly
+const toSpeechChunks = (text) => {
+  const clean = text
+    .replace(/\[(.*?)\]\(.*?\)/g, "$1")
+    .replace(/[*_`#>~]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return [];
+  const sentences = clean.match(/[^.!?]+[.!?]*\s*/g) || [clean];
+  const chunks = [];
+  let current = "";
+  for (const s of sentences) {
+    if ((current + s).length > 180 && current) {
+      chunks.push(current.trim());
+      current = s;
+    } else {
+      current += s;
+    }
+  }
+  if (current.trim()) chunks.push(current.trim());
+  return chunks;
+};
+
 export default function Chat({ sessionId, onSessionCreated }) {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
@@ -11,8 +41,15 @@ export default function Chat({ sessionId, onSessionCreated }) {
   const [pendingFile, setPendingFile] = useState(null);
   const [uploading, setUploading] = useState(false);
   const [suggestions, setSuggestions] = useState([]);
+  const [listening, setListening] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  const [speakingIndex, setSpeakingIndex] = useState(null);
+  const [voiceNote, setVoiceNote] = useState("");
   const logRef = useRef(null);
   const fileInputRef = useRef(null);
+  const recognitionRef = useRef(null);
+  const voiceReplyRef = useRef(false);
+  const submitRef = useRef(null);
 
   useEffect(() => {
     if (logRef.current) {
@@ -23,8 +60,11 @@ export default function Chat({ sessionId, onSessionCreated }) {
   useEffect(() => {
     if (!sessionId) {
       setMessages([]);
+      stopSpeaking();
       return;
     }
+
+    stopSpeaking();
 
     const loadMessages = async () => {
       const { data, error } = await supabase
@@ -41,6 +81,123 @@ export default function Chat({ sessionId, onSessionCreated }) {
 
     loadMessages();
   }, [sessionId]);
+
+  // Keep a reference to the latest submit function for the voice callbacks
+  useEffect(() => {
+    submitRef.current = submitText;
+  });
+
+  // Hide voice notes after a few seconds
+  useEffect(() => {
+    if (!voiceNote) return;
+    const t = setTimeout(() => setVoiceNote(""), 5000);
+    return () => clearTimeout(t);
+  }, [voiceNote]);
+
+  // Stop listening and speaking when the chat screen closes
+  useEffect(() => {
+    return () => {
+      if (canSpeak) window.speechSynthesis.cancel();
+      recognitionRef.current?.abort();
+    };
+  }, []);
+
+  const stopSpeaking = () => {
+    if (canSpeak) window.speechSynthesis.cancel();
+    setSpeaking(false);
+    setSpeakingIndex(null);
+  };
+
+  const speak = (text, index = null) => {
+    if (!canSpeak || !text) return;
+    window.speechSynthesis.cancel();
+    const chunks = toSpeechChunks(text);
+    if (chunks.length === 0) return;
+
+    const voices = window.speechSynthesis.getVoices();
+    const voice =
+      voices.find((v) => v.lang === "en-IN") ||
+      voices.find((v) => v.lang.startsWith("en"));
+
+    setSpeaking(true);
+    setSpeakingIndex(index);
+
+    chunks.forEach((chunk, i) => {
+      const utterance = new SpeechSynthesisUtterance(chunk);
+      utterance.lang = "en-IN";
+      if (voice) utterance.voice = voice;
+      utterance.rate = 1;
+      if (i === chunks.length - 1) {
+        utterance.onend = () => {
+          setSpeaking(false);
+          setSpeakingIndex(null);
+        };
+      }
+      utterance.onerror = (e) => {
+        if (e.error === "interrupted" || e.error === "canceled") return;
+        setSpeaking(false);
+        setSpeakingIndex(null);
+      };
+      window.speechSynthesis.speak(utterance);
+    });
+  };
+
+  const toggleListening = () => {
+    if (!SpeechRecognition) return;
+    if (listening) {
+      recognitionRef.current?.stop();
+      return;
+    }
+
+    stopSpeaking();
+    setVoiceNote("");
+
+    const rec = new SpeechRecognition();
+    rec.lang = "en-IN";
+    rec.interimResults = true;
+    rec.continuous = false;
+
+    let finalText = "";
+
+    rec.onstart = () => setListening(true);
+
+    rec.onresult = (e) => {
+      let interim = "";
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const transcript = e.results[i][0].transcript;
+        if (e.results[i].isFinal) finalText += transcript;
+        else interim += transcript;
+      }
+      setInput((finalText + interim).trim());
+    };
+
+    rec.onerror = (e) => {
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+        setVoiceNote("Microphone access is blocked. Allow it in your browser's site settings.");
+      } else if (e.error === "no-speech") {
+        setVoiceNote("I didn't hear anything. Tap the mic and try again.");
+      } else if (e.error !== "aborted") {
+        setVoiceNote("Voice input stopped. Please try again.");
+      }
+    };
+
+    rec.onend = () => {
+      setListening(false);
+      recognitionRef.current = null;
+      const text = finalText.trim();
+      if (text) {
+        voiceReplyRef.current = true;
+        submitRef.current?.(text);
+      }
+    };
+
+    recognitionRef.current = rec;
+    try {
+      rec.start();
+    } catch {
+      setListening(false);
+    }
+  };
 
   const getReply = async (text, imageUrl) => {
     const res = await fetch("https://sen-ai-backend.onrender.com/api/chat", {
@@ -99,6 +256,11 @@ export default function Chat({ sessionId, onSessionCreated }) {
   const submitText = async (userText) => {
     if (!userText.trim() && !pendingFile) return;
 
+    // If this message was spoken, SEN speaks the reply back
+    const speakReply = voiceReplyRef.current;
+    voiceReplyRef.current = false;
+
+    stopSpeaking();
     const fileToSend = pendingFile;
     setInput("");
     setPendingFile(null);
@@ -153,6 +315,7 @@ export default function Chat({ sessionId, onSessionCreated }) {
           { role: "assistant", content: data.reply },
         ]);
         setSuggestions(data.suggestions || []);
+        if (speakReply) speak(data.reply);
         await supabase.from("messages").insert({
           session_id: currentSessionId,
           role: "assistant",
@@ -220,6 +383,7 @@ export default function Chat({ sessionId, onSessionCreated }) {
     setEditText("");
     setLoading(true);
     setSuggestions([]);
+    stopSpeaking();
 
     try {
       const data = await getReply(newText);
@@ -245,6 +409,7 @@ export default function Chat({ sessionId, onSessionCreated }) {
     setMessages(truncated);
     setLoading(true);
     setSuggestions([]);
+    stopSpeaking();
 
     try {
       const data = await getReply(priorUserMsg.content);
@@ -274,7 +439,9 @@ export default function Chat({ sessionId, onSessionCreated }) {
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-accent opacity-60" />
                 <span className="relative inline-flex rounded-full w-1.5 h-1.5 bg-accent" />
               </span>
-              Say something to start the conversation
+              {SpeechRecognition
+                ? "Type a message, or tap the mic and speak"
+                : "Say something to start the conversation"}
             </span>
           </div>
         )}
@@ -342,10 +509,18 @@ export default function Chat({ sessionId, onSessionCreated }) {
                   {msg.content}
                 </div>
 
-                <div className="flex items-center gap-3 mt-1 h-5 opacity-0 group-hover:opacity-100 transition-opacity">
+                <div className="flex items-center gap-3 mt-1 h-5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
                   <button onClick={() => handleCopy(msg.content, i)} className="text-[11px] text-text-dim hover:text-accent transition-colors">
                     {copiedIndex === i ? "Copied" : "Copy"}
                   </button>
+                  {canSpeak && msg.role === "assistant" && !msg.error && (
+                    <button
+                      onClick={() => (speaking && speakingIndex === i ? stopSpeaking() : speak(msg.content, i))}
+                      className="text-[11px] text-text-dim hover:text-accent transition-colors"
+                    >
+                      {speaking && speakingIndex === i ? "Stop" : "Listen"}
+                    </button>
+                  )}
                   {msg.role === "user" && (
                     <button onClick={() => startEdit(i, msg.content)} className="text-[11px] text-text-dim hover:text-accent transition-colors">
                       Edit
@@ -399,6 +574,36 @@ export default function Chat({ sessionId, onSessionCreated }) {
         </div>
       )}
 
+      {listening && (
+        <div className="flex items-center gap-2 mb-2 text-xs text-accent animate-fade-in">
+          <span className="relative flex w-2 h-2">
+            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-accent opacity-75" />
+            <span className="relative inline-flex rounded-full w-2 h-2 bg-accent" />
+          </span>
+          Listening… speak now, then pause to send
+        </div>
+      )}
+
+      {speaking && (
+        <div className="flex items-center justify-between gap-2 bg-surface border border-border border-l-2 border-l-accent rounded-lg px-3 py-2 mb-2 text-xs text-text-dim animate-fade-in">
+          <span className="flex items-center gap-2">
+            <span className="flex items-end gap-0.5 h-3">
+              <span className="w-0.5 h-1.5 bg-accent animate-pulse" />
+              <span className="w-0.5 h-3 bg-accent animate-pulse [animation-delay:-0.2s]" />
+              <span className="w-0.5 h-2 bg-accent animate-pulse [animation-delay:-0.4s]" />
+            </span>
+            SEN is speaking…
+          </span>
+          <button onClick={stopSpeaking} className="text-accent hover:brightness-110 font-semibold">
+            Stop
+          </button>
+        </div>
+      )}
+
+      {voiceNote && !listening && (
+        <p className="mb-2 text-xs text-danger animate-fade-in">{voiceNote}</p>
+      )}
+
       <form className="flex gap-1.5 sm:gap-2.5 py-3 sm:py-4 border-t border-border" onSubmit={sendMessage}>
         <input type="file" ref={fileInputRef} className="hidden" onChange={handleFileSelect} />
         <button
@@ -411,12 +616,31 @@ export default function Chat({ sessionId, onSessionCreated }) {
             <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
           </svg>
         </button>
+        {SpeechRecognition && (
+          <button
+            type="button"
+            onClick={toggleListening}
+            disabled={loading}
+            className={`relative shrink-0 w-10 h-10 sm:w-11 sm:h-11 flex items-center justify-center rounded-full border transition-colors disabled:opacity-60 ${
+              listening
+                ? "bg-accent text-[#1a1410] border-accent"
+                : "border-border text-text-dim hover:border-accent-dim hover:text-text"
+            }`}
+            title={listening ? "Stop listening" : "Speak your message"}
+          >
+            {listening && <span className="absolute inset-0 rounded-full bg-accent/40 animate-ping" />}
+            <svg className="relative" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="9" y="2" width="6" height="12" rx="3" />
+              <path d="M5 11a7 7 0 0 0 14 0M12 18v4M8 22h8" />
+            </svg>
+          </button>
+        )}
         <input
           className="flex-1 min-w-0 bg-surface border border-border rounded-full px-3.5 sm:px-4.5 py-2.5 sm:py-3 text-text placeholder:text-text-dim text-sm sm:text-[0.95rem] focus:outline-none focus:border-accent-dim focus:ring-2 focus:ring-accent/20 transition-all"
           type="text"
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder="Message SEN..."
+          placeholder={listening ? "Listening…" : "Message SEN..."}
         />
         <button
           className="shrink-0 bg-accent text-[#1a1410] rounded-full px-3.5 sm:px-5.5 py-2.5 sm:py-3 font-semibold text-sm hover:brightness-110 hover:scale-[1.03] active:scale-[0.97] disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:scale-100 transition-all flex items-center gap-1.5"
