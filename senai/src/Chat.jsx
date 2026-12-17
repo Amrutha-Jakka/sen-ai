@@ -31,6 +31,13 @@ const toSpeechChunks = (text) => {
   return chunks;
 };
 
+// The last few messages of the chat, sent to the AI so it can answer in context
+const buildHistory = (list) =>
+  list
+    .filter((m) => !m.error && m.content && m.content.trim())
+    .slice(-10)
+    .map((m) => ({ role: m.role, content: m.content }));
+
 export default function Chat({ sessionId, onSessionCreated }) {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
@@ -201,11 +208,11 @@ export default function Chat({ sessionId, onSessionCreated }) {
     }
   };
 
-  const getReply = async (text, imageUrl) => {
+  const getReply = async (text, imageUrl, history = []) => {
     const res = await fetch("https://sen-ai-backend.onrender.com/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: text, imageUrl: imageUrl || null }),
+      body: JSON.stringify({ message: text, imageUrl: imageUrl || null, history }),
     });
     return res.json();
   };
@@ -303,7 +310,7 @@ export default function Chat({ sessionId, onSessionCreated }) {
       const promptText = fileUrl && !isImg
         ? `${userText}\n\n[User attached a file: ${fileName}]`
         : userText;
-      const data = await getReply(promptText, fileUrl && isImg ? fileUrl : null);
+      const data = await getReply(promptText, fileUrl && isImg ? fileUrl : null, buildHistory(messages));
 
       if (data.error) {
         setMessages((prev) => [
@@ -388,7 +395,7 @@ export default function Chat({ sessionId, onSessionCreated }) {
     stopSpeaking();
 
     try {
-      const data = await getReply(newText);
+      const data = await getReply(newText, null, buildHistory(truncated));
       const finalMessages = data.error
         ? [...truncated, updatedUserMsg, { role: "assistant", content: data.error, error: true }]
         : [...truncated, updatedUserMsg, { role: "assistant", content: data.reply }];
@@ -414,7 +421,12 @@ export default function Chat({ sessionId, onSessionCreated }) {
     stopSpeaking();
 
     try {
-      const data = await getReply(priorUserMsg.content);
+      const priorIndex = truncated.lastIndexOf(priorUserMsg);
+      const data = await getReply(
+        priorUserMsg.content,
+        priorUserMsg.file_url && isImage(priorUserMsg.file_name) ? priorUserMsg.file_url : null,
+        buildHistory(truncated.slice(0, priorIndex))
+      );
       const finalMessages = data.error
         ? [...truncated, { role: "assistant", content: data.error, error: true }]
         : [...truncated, { role: "assistant", content: data.reply }];
