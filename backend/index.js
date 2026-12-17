@@ -17,30 +17,55 @@ const supabase = createClient(
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
+// Model names change over time. If you see "model_not_found" in the logs,
+// check https://console.groq.com/docs/models and update these two lines.
+const TEXT_MODEL = "openai/gpt-oss-20b";
+const VISION_MODEL = "qwen/qwen3.8-27b";
+
+const SYSTEM_PROMPT =
+  "You are SEN, a helpful AI assistant. If asked your name or what you are, always say you are SEN. Never mention ChatGPT, OpenAI, Groq, or any underlying model or company.";
+
+// How much of the earlier conversation is sent to the AI with each question
+const MAX_HISTORY = 10;
+const MAX_CONTENT_CHARS = 4000;
+
+function cleanHistory(history) {
+  if (!Array.isArray(history)) return [];
+  return history
+    .filter(
+      (m) =>
+        m &&
+        (m.role === "user" || m.role === "assistant") &&
+        typeof m.content === "string" &&
+        m.content.trim()
+    )
+    .slice(-MAX_HISTORY)
+    .map((m) => ({ role: m.role, content: m.content.slice(0, MAX_CONTENT_CHARS) }));
+}
+
 // Basic health check route
 app.get("/", (req, res) => {
   res.json({ message: "SEN backend is running" });
 });
 
-// Example route: check Supabase connection
+// Check the Supabase connection
 app.get("/api/health/supabase", async (req, res) => {
-  const { data, error } = await supabase.auth.getSession();
+  const { error } = await supabase.auth.getSession();
   if (error) {
     return res.status(500).json({ connected: false, error: error.message });
   }
   res.json({ connected: true });
 });
 
-// Chat route: send a message, get an AI response back
+// Chat route: send a message (and recent history), get an AI reply back
 app.post("/api/chat", async (req, res) => {
-  const { message, imageUrl } = req.body;
+  const { message, imageUrl, history } = req.body;
 
   if (!message && !imageUrl) {
     return res.status(400).json({ error: "Message is required" });
   }
 
-  const systemPrompt =
-    "You are SEN, a helpful AI assistant. If asked your name or what you are, always say you are SEN. Never mention ChatGPT, OpenAI, Groq, or any underlying model or company.";
+  const earlier = cleanHistory(history);
 
   try {
     let completion;
@@ -48,9 +73,10 @@ app.post("/api/chat", async (req, res) => {
     if (imageUrl) {
       // Use a vision-capable model when an image is attached
       completion = await groq.chat.completions.create({
-        model: "qwen/qwen3.8-27b",
+        model: VISION_MODEL,
         messages: [
-          { role: "system", content: systemPrompt },
+          { role: "system", content: SYSTEM_PROMPT },
+          ...earlier,
           {
             role: "user",
             content: [
@@ -62,9 +88,10 @@ app.post("/api/chat", async (req, res) => {
       });
     } else {
       completion = await groq.chat.completions.create({
-        model: "openai/gpt-oss-20b",
+        model: TEXT_MODEL,
         messages: [
-          { role: "system", content: systemPrompt },
+          { role: "system", content: SYSTEM_PROMPT },
+          ...earlier,
           { role: "user", content: message },
         ],
       });
@@ -76,7 +103,7 @@ app.post("/api/chat", async (req, res) => {
     let suggestions = [];
     try {
       const suggestionCompletion = await groq.chat.completions.create({
-        model: "openai/gpt-oss-20b",
+        model: TEXT_MODEL,
         messages: [
           {
             role: "system",
