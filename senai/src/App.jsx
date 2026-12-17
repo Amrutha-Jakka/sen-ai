@@ -43,6 +43,10 @@ function App() {
         activeSessionId={activeSessionId}
         onSelectSession={setActiveSessionId}
         onNewChat={() => setActiveSessionId(null)}
+        onSessionDeleted={(id) => {
+          // If the open chat was deleted, go back to a fresh chat
+          if (id === activeSessionId) setActiveSessionId(null);
+        }}
         isOpen={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
       />
