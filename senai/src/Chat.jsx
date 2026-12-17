@@ -174,6 +174,8 @@ export default function Chat({ sessionId, onSessionCreated }) {
     rec.onerror = (e) => {
       if (e.error === "not-allowed" || e.error === "service-not-allowed") {
         setVoiceNote("Microphone access is blocked. Allow it in your browser's site settings.");
+      } else if (e.error === "audio-capture") {
+        setVoiceNote("No microphone found on this device. Connect one, or type your message instead.");
       } else if (e.error === "no-speech") {
         setVoiceNote("I didn't hear anything. Tap the mic and try again.");
       } else if (e.error !== "aborted") {
