@@ -3,6 +3,8 @@ import cors from "cors";
 import dotenv from "dotenv";
 import { createClient } from "@supabase/supabase-js";
 import Groq from "groq-sdk";
+import { PDFParse } from "pdf-parse";
+import mammoth from "mammoth";
 
 dotenv.config();
 
@@ -43,6 +45,122 @@ function cleanHistory(history) {
     .map((m) => ({ role: m.role, content: m.content.slice(0, MAX_CONTENT_CHARS) }));
 }
 
+// ---------- Reading uploaded documents (PDF, Word, text files) ----------
+
+const MAX_DOC_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_DOC_CHARS = 15000; // how much document text is sent to the AI
+const TEXT_EXTENSIONS = [
+  "txt", "md", "csv", "json", "js", "jsx", "ts", "tsx", "py", "java", "c", "cpp",
+  "h", "html", "css", "xml", "yml", "yaml", "sql", "log", "ini",
+];
+
+// Remember recently read documents so follow-up questions are fast
+const docCache = new Map();
+
+function extensionOf(name) {
+  const match = /\.([a-z0-9]+)$/i.exec(name || "");
+  return match ? match[1].toLowerCase() : "";
+}
+
+// Only files from our own Supabase storage bucket may be downloaded
+function isOwnStorageUrl(url) {
+  try {
+    const target = new URL(url);
+    const base = new URL(process.env.SUPABASE_URL);
+    return (
+      target.protocol === base.protocol &&
+      target.hostname === base.hostname &&
+      target.pathname.startsWith("/storage/v1/object/public/chat-uploads/")
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function extractText(buffer, name) {
+  const ext = extensionOf(name);
+
+  if (ext === "pdf") {
+    const parser = new PDFParse({ data: new Uint8Array(buffer) });
+    try {
+      const result = await parser.getText({ pageJoiner: "\n\n" });
+      return result.text || "";
+    } finally {
+      await parser.destroy();
+    }
+  }
+
+  if (ext === "docx") {
+    const result = await mammoth.extractRawText({ buffer });
+    return result.value || "";
+  }
+
+  if (TEXT_EXTENSIONS.includes(ext)) {
+    return buffer.toString("utf8");
+  }
+
+  throw new Error("unsupported");
+}
+
+// Returns { text, note }. It never throws: problems come back as a note.
+async function readDocument(url, name) {
+  if (docCache.has(url)) return docCache.get(url);
+
+  let result;
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(20000) });
+    if (!response.ok) throw new Error("download");
+
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.length > MAX_DOC_BYTES) {
+      return { text: "", note: "the file is larger than 10 MB" };
+    }
+
+    const raw = (await extractText(buffer, name))
+      .replace(/\r/g, "")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+
+    if (!raw) {
+      return {
+        text: "",
+        note: "it has no selectable text (it may be a scanned document or a picture of text)",
+      };
+    }
+
+    result =
+      raw.length > MAX_DOC_CHARS
+        ? {
+            text: raw.slice(0, MAX_DOC_CHARS),
+            note: "only the first part of the document was read because it is long",
+          }
+        : { text: raw, note: "" };
+  } catch (err) {
+    return {
+      text: "",
+      note:
+        err.message === "unsupported"
+          ? "this file type cannot be read yet (supported: PDF, Word .docx and text files)"
+          : "the file could not be opened",
+    };
+  }
+
+  docCache.set(url, result);
+  if (docCache.size > 30) docCache.delete(docCache.keys().next().value);
+  return result;
+}
+
+// Instructions that give the AI the document text
+function buildDocumentContext(name, doc) {
+  const safeName = (name || "document").replace(/["\r\n]/g, "").slice(0, 100);
+  if (doc.text) {
+    return `The user attached a document named "${safeName}". Use its text to answer the user's questions about it.${
+      doc.note ? ` Note: ${doc.note}.` : ""
+    }\n\nDocument text:\n"""\n${doc.text}\n"""`;
+  }
+  return `The user attached a file named "${safeName}", but ${doc.note}. Tell the user this briefly and suggest what they can do, for example upload a text-based PDF or paste the text into the chat.`;
+}
+
 // Basic health check route
 app.get("/", (req, res) => {
   res.json({ message: "SEN backend is running" });
@@ -57,17 +175,32 @@ app.get("/api/health/supabase", async (req, res) => {
   res.json({ connected: true });
 });
 
-// Chat route: send a message (and recent history), get an AI reply back
+// Chat route: send a message (plus recent history and any attachment), get an AI reply
 app.post("/api/chat", async (req, res) => {
-  const { message, imageUrl, history } = req.body;
+  const { message, imageUrl, history, documentUrl, documentName } = req.body;
 
-  if (!message && !imageUrl) {
+  if (!message && !imageUrl && !documentUrl) {
     return res.status(400).json({ error: "Message is required" });
   }
 
   const earlier = cleanHistory(history);
 
   try {
+    // If a document is attached, read its text and give it to the AI
+    let documentMessages = [];
+    if (documentUrl) {
+      if (!isOwnStorageUrl(documentUrl)) {
+        return res.status(400).json({ error: "Invalid file link" });
+      }
+      const doc = await readDocument(documentUrl, documentName);
+      documentMessages = [
+        { role: "system", content: buildDocumentContext(documentName, doc) },
+      ];
+    }
+
+    const question =
+      message || (documentUrl ? "Please summarize this document." : "");
+
     let completion;
 
     if (imageUrl) {
@@ -91,8 +224,9 @@ app.post("/api/chat", async (req, res) => {
         model: TEXT_MODEL,
         messages: [
           { role: "system", content: SYSTEM_PROMPT },
+          ...documentMessages,
           ...earlier,
-          { role: "user", content: message },
+          { role: "user", content: question },
         ],
       });
     }
@@ -112,7 +246,7 @@ app.post("/api/chat", async (req, res) => {
           },
           {
             role: "user",
-            content: `User asked: ${message || "(sent an image)"}\nAssistant replied: ${reply}`,
+            content: `User asked: ${question || "(sent an image)"}\nAssistant replied: ${reply}`,
           },
         ],
       });
