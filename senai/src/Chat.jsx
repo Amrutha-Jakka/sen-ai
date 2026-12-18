@@ -38,6 +38,22 @@ const buildHistory = (list) =>
     .slice(-10)
     .map((m) => ({ role: m.role, content: m.content }));
 
+const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
+const IMAGE_RE = /\.(png|jpe?g|jfif|gif|webp|bmp)$/i;
+
+// The newest attachment in a chat, so follow-up questions can still use it
+const attachmentFor = (list) => {
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (m.file_url) {
+      return IMAGE_RE.test(m.file_name || "")
+        ? { imageUrl: m.file_url }
+        : { documentUrl: m.file_url, documentName: m.file_name };
+    }
+  }
+  return {};
+};
+
 export default function Chat({ sessionId, onSessionCreated }) {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
@@ -208,11 +224,17 @@ export default function Chat({ sessionId, onSessionCreated }) {
     }
   };
 
-  const getReply = async (text, imageUrl, history = []) => {
+  const getReply = async (text, attachment = {}, history = []) => {
     const res = await fetch("https://sen-ai-backend.onrender.com/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: text, imageUrl: imageUrl || null, history }),
+      body: JSON.stringify({
+        message: text,
+        imageUrl: attachment.imageUrl || null,
+        documentUrl: attachment.documentUrl || null,
+        documentName: attachment.documentName || null,
+        history,
+      }),
     });
     return res.json();
   };
@@ -242,7 +264,11 @@ export default function Chat({ sessionId, onSessionCreated }) {
 
   const handleFileSelect = (e) => {
     const file = e.target.files[0];
-    if (file) setPendingFile(file);
+    if (file && file.size > MAX_FILE_BYTES) {
+      setVoiceNote("That file is larger than 10 MB. Please choose a smaller one.");
+    } else if (file) {
+      setPendingFile(file);
+    }
     e.target.value = "";
   };
 
@@ -306,11 +332,13 @@ export default function Chat({ sessionId, onSessionCreated }) {
         file_name: fileName,
       });
 
-      const isImg = fileName ? /\.(png|jpe?g|jfif|gif|webp|bmp)$/i.test(fileName) : false;
-      const promptText = fileUrl && !isImg
-        ? `${userText}\n\n[User attached a file: ${fileName}]`
-        : userText;
-      const data = await getReply(promptText, fileUrl && isImg ? fileUrl : null, buildHistory(messages));
+      // A new file is used for this question; otherwise keep using the chat's latest file
+      const attachment = fileUrl
+        ? IMAGE_RE.test(fileName)
+          ? { imageUrl: fileUrl }
+          : { documentUrl: fileUrl, documentName: fileName }
+        : attachmentFor(messages);
+      const data = await getReply(userText, attachment, buildHistory(messages));
 
       if (data.error) {
         setMessages((prev) => [
@@ -395,7 +423,7 @@ export default function Chat({ sessionId, onSessionCreated }) {
     stopSpeaking();
 
     try {
-      const data = await getReply(newText, null, buildHistory(truncated));
+      const data = await getReply(newText, attachmentFor(truncated), buildHistory(truncated));
       const finalMessages = data.error
         ? [...truncated, updatedUserMsg, { role: "assistant", content: data.error, error: true }]
         : [...truncated, updatedUserMsg, { role: "assistant", content: data.reply }];
@@ -424,7 +452,7 @@ export default function Chat({ sessionId, onSessionCreated }) {
       const priorIndex = truncated.lastIndexOf(priorUserMsg);
       const data = await getReply(
         priorUserMsg.content,
-        priorUserMsg.file_url && isImage(priorUserMsg.file_name) ? priorUserMsg.file_url : null,
+        attachmentFor(truncated),
         buildHistory(truncated.slice(0, priorIndex))
       );
       const finalMessages = data.error
