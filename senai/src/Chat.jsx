@@ -39,6 +39,37 @@ const buildHistory = (list) =>
     .map((m) => ({ role: m.role, content: m.content }));
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_IMAGE_SIDE = 2048; // larger photos are shrunk so the AI can read them
+const RESIZABLE_RE = /\.(png|jpe?g|jfif|webp|bmp)$/i;
+
+// Shrinks very large photos before upload. Small images and other files are left as they are.
+const prepareFile = async (file) => {
+  if (!RESIZABLE_RE.test(file.name) || typeof createImageBitmap !== "function") return file;
+  try {
+    const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" }).catch(() =>
+      createImageBitmap(file)
+    );
+    const longest = Math.max(bitmap.width, bitmap.height);
+    if (longest <= MAX_IMAGE_SIDE) {
+      bitmap.close();
+      return file;
+    }
+    const scale = MAX_IMAGE_SIDE / longest;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85));
+    if (!blob) return file;
+    return new File([blob], file.name.replace(/\.[^.]+$/, "") + ".jpg", { type: "image/jpeg" });
+  } catch {
+    return file;
+  }
+};
 const IMAGE_RE = /\.(png|jpe?g|jfif|gif|webp|bmp)$/i;
 
 // The newest attachment in a chat, so follow-up questions can still use it
@@ -53,6 +84,197 @@ const attachmentFor = (list) => {
   }
   return {};
 };
+
+// ---------- Calendar and email helpers ----------
+
+const pad2 = (n) => String(n).padStart(2, "0");
+
+// Current local time, so SEN can work out "tomorrow at 5pm"
+const localNowString = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+};
+
+// "2026-12-19T17:00" -> "20261219T170000", "2026-12-19" -> "20261219"
+const toCalStamp = (s) => s.replace(/[-:]/g, "") + (s.includes("T") ? "00" : "");
+
+const partsOf = (start) => {
+  const [d, t = "00:00"] = start.split("T");
+  const [y, mo, da] = d.split("-").map(Number);
+  const [h, mi] = t.split(":").map(Number);
+  return { y, mo, da, h, mi };
+};
+
+const addMinutes = (start, minutes) => {
+  const { y, mo, da, h, mi } = partsOf(start);
+  const dt = new Date(Date.UTC(y, mo - 1, da, h, mi + minutes));
+  return `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}T${pad2(dt.getUTCHours())}:${pad2(dt.getUTCMinutes())}`;
+};
+
+const addDays = (date, days) => {
+  const { y, mo, da } = partsOf(date);
+  const dt = new Date(Date.UTC(y, mo - 1, da + days));
+  return `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`;
+};
+
+const eventEnd = (ev) =>
+  ev.start.includes("T") ? addMinutes(ev.start, ev.durationMinutes) : addDays(ev.start, 1);
+
+const googleCalendarUrl = (ev, timeZone) => {
+  const params = new URLSearchParams({
+    action: "TEMPLATE",
+    text: ev.title,
+    dates: `${toCalStamp(ev.start)}/${toCalStamp(eventEnd(ev))}`,
+    details: ev.description || "",
+    location: ev.location || "",
+  });
+  if (timeZone && ev.start.includes("T")) params.set("ctz", timeZone);
+  return `https://calendar.google.com/calendar/render?${params.toString()}`;
+};
+
+const icsEscape = (t) =>
+  (t || "").replace(/\\/g, "\\\\").replace(/\r?\n/g, "\\n").replace(/,/g, "\\,").replace(/;/g, "\\;");
+
+// A .ics file works with Google Calendar, Outlook and Apple Calendar
+const buildIcs = (ev) => {
+  const timed = ev.start.includes("T");
+  const when = (s) => (timed ? `:${toCalStamp(s)}` : `;VALUE=DATE:${toCalStamp(s)}`);
+  const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+  return [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//SEN//Assistant//EN",
+    "BEGIN:VEVENT",
+    `UID:${Date.now()}@sen-assistant`,
+    `DTSTAMP:${stamp}`,
+    `DTSTART${when(ev.start)}`,
+    `DTEND${when(eventEnd(ev))}`,
+    `SUMMARY:${icsEscape(ev.title)}`,
+    ev.location ? `LOCATION:${icsEscape(ev.location)}` : null,
+    ev.description ? `DESCRIPTION:${icsEscape(ev.description)}` : null,
+    "END:VEVENT",
+    "END:VCALENDAR",
+  ]
+    .filter(Boolean)
+    .join("\r\n");
+};
+
+// Links are limited in length, so very long emails are cut here (Copy always has the full text)
+const MAX_LINK_BODY = 1500;
+
+const gmailUrl = (m) => {
+  const params = new URLSearchParams({
+    view: "cm",
+    fs: "1",
+    to: m.to || "",
+    su: m.subject || "",
+    body: (m.body || "").slice(0, MAX_LINK_BODY),
+  });
+  return `https://mail.google.com/mail/?${params.toString()}`;
+};
+
+const mailtoUrl = (m) =>
+  `mailto:${m.to || ""}?subject=${encodeURIComponent(m.subject || "")}&body=${encodeURIComponent(
+    (m.body || "").slice(0, MAX_LINK_BODY)
+  )}`;
+
+const formatEventTime = (ev) => {
+  const { y, mo, da, h, mi } = partsOf(ev.start);
+  const day = new Date(y, mo - 1, da, h, mi).toLocaleDateString(undefined, {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+  if (!ev.start.includes("T")) return `${day} · All day`;
+  const time = (s) => {
+    const p = partsOf(s);
+    return new Date(p.y, p.mo - 1, p.da, p.h, p.mi).toLocaleTimeString(undefined, {
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  };
+  return `${day} · ${time(ev.start)} – ${time(eventEnd(ev))}`;
+};
+
+// Buttons shown under a reply when the user asked for a calendar event or an email
+function ActionCard({ action }) {
+  const [copied, setCopied] = useState(false);
+
+  const button =
+    "text-xs border border-border rounded-full px-3 py-1.5 text-text-dim hover:border-accent-dim hover:text-accent transition-colors";
+  const primary =
+    "text-xs bg-accent text-[#1a1410] font-semibold rounded-full px-3 py-1.5 hover:brightness-110 transition-all";
+
+  if (action.type === "event") {
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const downloadIcs = () => {
+      const blob = new Blob([buildIcs(action)], { type: "text/calendar;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${action.title.replace(/[^a-z0-9]+/gi, "-").toLowerCase() || "event"}.ics`;
+      link.click();
+      URL.revokeObjectURL(url);
+    };
+
+    return (
+      <div className="w-full max-w-[90%] sm:max-w-[78%] mt-2 bg-surface-2 border border-border rounded-xl p-3 text-sm animate-fade-up">
+        <p className="text-[11px] uppercase tracking-wide text-accent mb-1">Calendar event</p>
+        <p className="font-semibold text-text">{action.title}</p>
+        <p className="text-text-dim text-xs mt-0.5">{formatEventTime(action)}</p>
+        {action.location && <p className="text-text-dim text-xs mt-0.5">{action.location}</p>}
+        <div className="flex flex-wrap gap-2 mt-3">
+          <a
+            href={googleCalendarUrl(action, timeZone)}
+            target="_blank"
+            rel="noreferrer"
+            className={primary}
+          >
+            Add to Google Calendar
+          </a>
+          <button onClick={downloadIcs} className={button}>
+            Download .ics
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (action.type === "email") {
+    const copyEmail = () => {
+      const full = `${action.to ? `To: ${action.to}\n` : ""}Subject: ${action.subject}\n\n${action.body}`;
+      navigator.clipboard.writeText(full);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    };
+
+    return (
+      <div className="w-full max-w-[90%] sm:max-w-[78%] mt-2 bg-surface-2 border border-border rounded-xl p-3 text-sm animate-fade-up">
+        <p className="text-[11px] uppercase tracking-wide text-accent mb-1">Email draft</p>
+        {action.to && <p className="text-text-dim text-xs">To: {action.to}</p>}
+        <p className="font-semibold text-text">{action.subject || "(no subject)"}</p>
+        <p className="text-text-dim text-xs mt-1 whitespace-pre-wrap line-clamp-4">{action.body}</p>
+        <div className="flex flex-wrap gap-2 mt-3">
+          <a href={gmailUrl(action)} target="_blank" rel="noreferrer" className={primary}>
+            Open in Gmail
+          </a>
+          <a href={mailtoUrl(action)} className={button}>
+            Open in email app
+          </a>
+          <button onClick={copyEmail} className={button}>
+            {copied ? "Copied" : "Copy email"}
+          </button>
+        </div>
+        <p className="text-[11px] text-text-dim mt-2">
+          Nothing is sent until you press Send in your email.
+        </p>
+      </div>
+    );
+  }
+
+  return null;
+}
 
 export default function Chat({ sessionId, onSessionCreated }) {
   const [messages, setMessages] = useState([]);
@@ -233,6 +455,8 @@ export default function Chat({ sessionId, onSessionCreated }) {
         imageUrl: attachment.imageUrl || null,
         documentUrl: attachment.documentUrl || null,
         documentName: attachment.documentName || null,
+        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        localNow: localNowString(),
         history,
       }),
     });
@@ -312,8 +536,9 @@ export default function Chat({ sessionId, onSessionCreated }) {
 
       if (fileToSend) {
         setUploading(true);
-        fileUrl = await uploadFile(fileToSend, user.id);
-        fileName = fileToSend.name;
+        const prepared = await prepareFile(fileToSend);
+        fileUrl = await uploadFile(prepared, user.id);
+        fileName = prepared.name;
         setUploading(false);
       }
 
@@ -349,7 +574,7 @@ export default function Chat({ sessionId, onSessionCreated }) {
       } else {
         setMessages((prev) => [
           ...prev,
-          { role: "assistant", content: data.reply },
+          { role: "assistant", content: data.reply, action: data.action || null },
         ]);
         setSuggestions(data.suggestions || []);
         if (speakReply) speak(data.reply);
@@ -426,7 +651,7 @@ export default function Chat({ sessionId, onSessionCreated }) {
       const data = await getReply(newText, attachmentFor(truncated), buildHistory(truncated));
       const finalMessages = data.error
         ? [...truncated, updatedUserMsg, { role: "assistant", content: data.error, error: true }]
-        : [...truncated, updatedUserMsg, { role: "assistant", content: data.reply }];
+        : [...truncated, updatedUserMsg, { role: "assistant", content: data.reply, action: data.action || null }];
 
       setMessages(finalMessages);
       if (!data.error) setSuggestions(data.suggestions || []);
@@ -457,7 +682,7 @@ export default function Chat({ sessionId, onSessionCreated }) {
       );
       const finalMessages = data.error
         ? [...truncated, { role: "assistant", content: data.error, error: true }]
-        : [...truncated, { role: "assistant", content: data.reply }];
+        : [...truncated, { role: "assistant", content: data.reply, action: data.action || null }];
 
       setMessages(finalMessages);
       if (!data.error) setSuggestions(data.suggestions || []);
@@ -574,6 +799,8 @@ export default function Chat({ sessionId, onSessionCreated }) {
                     </button>
                   )}
                 </div>
+
+                {msg.action && <ActionCard action={msg.action} />}
               </>
             )}
           </div>
